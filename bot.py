@@ -31,6 +31,7 @@ history_lock = threading.Lock()
 
 def telegram(method, data=None):
     if not TOKEN:
+        logger.error("BOT_TOKEN is missing")
         return None
 
     try:
@@ -39,11 +40,22 @@ def telegram(method, data=None):
             json=data or {},
             timeout=20
         )
-        response.raise_for_status()
-        return response.json()
 
-    except requests.RequestException as error:
-        logger.error("Telegram request failed: %s", error)
+        try:
+            result = response.json()
+        except ValueError:
+            result = {"ok": False, "description": response.text[:500]}
+
+        if not response.ok or not result.get("ok"):
+            logger.error(
+                "TELEGRAM API ERROR method=%s http=%s result=%s",
+                method, response.status_code, result
+            )
+
+        return result
+
+    except requests.RequestException:
+        logger.exception("Telegram request failed: method=%s", method)
         return None
 
 
@@ -132,15 +144,25 @@ def is_spam(chat_id, user_id, text):
 
 
 def delete_spam(chat_id, message_id):
+    logger.info(
+        "DELETE ATTEMPT chat=%s message=%s",
+        chat_id, message_id
+    )
+
     result = telegram("deleteMessage", {
         "chat_id": chat_id,
         "message_id": message_id
     })
 
     if result and result.get("ok"):
-        logger.info("SPAM MESSAGE DELETED")
-    else:
-        logger.warning("Could not delete spam message")
+        logger.info("SPAM MESSAGE DELETED chat=%s", chat_id)
+        return True
+
+    logger.warning(
+        "SPAM DELETE FAILED chat=%s message=%s result=%s",
+        chat_id, message_id, result
+    )
+    return False
 
 
 def process_update(data):
@@ -178,6 +200,10 @@ def process_update(data):
 
     # Anti-Spam protection for groups
     if is_group(chat) and sender.get("id"):
+        logger.info(
+            "GROUP MESSAGE RECEIVED chat=%s user=%s",
+            chat_id, sender.get("id")
+        )
 
         # Ignore bots and anonymous admin messages
         if sender.get("is_bot") or message.get("sender_chat"):
@@ -187,7 +213,13 @@ def process_update(data):
             user_id = sender["id"]
 
             # Group admins are exempt
-            if not is_admin(chat_id, user_id):
+            admin = is_admin(chat_id, user_id)
+            logger.info(
+                "ADMIN CHECK chat=%s user=%s admin=%s",
+                chat_id, user_id, admin
+            )
+
+            if not admin:
                 if is_spam(chat_id, user_id, text):
                     if message_id:
                         delete_spam(chat_id, message_id)
