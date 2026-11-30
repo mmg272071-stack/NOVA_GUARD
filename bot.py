@@ -326,6 +326,11 @@ def process_update(data):
     if not message:
         return
 
+    # NOVA GUARD V1.4 Advertisement System
+    from ads_system import handle_update
+    if handle_update(message, TOKEN, is_admin):
+        return
+
     chat = message.get("chat", {})
     chat_id = chat.get("id")
     message_id = message.get("message_id")
