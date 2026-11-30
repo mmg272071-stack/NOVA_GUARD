@@ -1,7 +1,10 @@
 import os
+import time
 import logging
+import threading
 import requests
 
+from collections import defaultdict, deque
 from flask import Flask, request, jsonify
 
 TOKEN = os.getenv("BOT_TOKEN", "")
@@ -14,6 +17,16 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("NOVA_GUARD")
 
 app = Flask(__name__)
+
+# Anti-Spam Settings
+FLOOD_LIMIT = 6
+FLOOD_WINDOW = 8
+REPEAT_LIMIT = 3
+REPEAT_WINDOW = 15
+
+message_history = defaultdict(deque)
+admin_cache = {}
+history_lock = threading.Lock()
 
 
 def telegram(method, data=None):
@@ -28,6 +41,7 @@ def telegram(method, data=None):
         )
         response.raise_for_status()
         return response.json()
+
     except requests.RequestException as error:
         logger.error("Telegram request failed: %s", error)
         return None
@@ -40,6 +54,95 @@ def send_message(chat_id, text):
     })
 
 
+def is_group(chat):
+    return chat.get("type") in ("group", "supergroup")
+
+
+def is_admin(chat_id, user_id):
+    key = (chat_id, user_id)
+    now = time.monotonic()
+
+    cached = admin_cache.get(key)
+
+    if cached and cached["expires"] > now:
+        return cached["admin"]
+
+    result = telegram("getChatMember", {
+        "chat_id": chat_id,
+        "user_id": user_id
+    })
+
+    # Fail safely if Telegram cannot verify membership.
+    if not result or not result.get("ok"):
+        return True
+
+    status = result.get("result", {}).get("status")
+
+    admin = status in ("creator", "administrator")
+
+    admin_cache[key] = {
+        "admin": admin,
+        "expires": now + 60
+    }
+
+    return admin
+
+
+def is_spam(chat_id, user_id, text):
+    now = time.monotonic()
+    key = (chat_id, user_id)
+
+    normalized = " ".join(text.lower().split())
+
+    if not normalized:
+        return False
+
+    with history_lock:
+        history = message_history[key]
+
+        # Remove old messages
+        while history and now - history[0][0] > REPEAT_WINDOW:
+            history.popleft()
+
+        history.append((now, normalized))
+
+        recent = [
+            item for item in history
+            if now - item[0] <= FLOOD_WINDOW
+        ]
+
+        repeats = sum(
+            1 for _, old_text in history
+            if old_text == normalized
+        )
+
+        flood = len(recent) > FLOOD_LIMIT
+        repeated = repeats >= REPEAT_LIMIT
+
+        if flood or repeated:
+            history.clear()
+            logger.warning(
+                "SPAM DETECTED: chat=%s user=%s",
+                chat_id,
+                user_id
+            )
+            return True
+
+    return False
+
+
+def delete_spam(chat_id, message_id):
+    result = telegram("deleteMessage", {
+        "chat_id": chat_id,
+        "message_id": message_id
+    })
+
+    if result and result.get("ok"):
+        logger.info("SPAM MESSAGE DELETED")
+    else:
+        logger.warning("Could not delete spam message")
+
+
 def process_update(data):
     message = data.get("message") or data.get("edited_message")
 
@@ -48,6 +151,9 @@ def process_update(data):
 
     chat = message.get("chat", {})
     chat_id = chat.get("id")
+    message_id = message.get("message_id")
+    sender = message.get("from", {})
+
     text = message.get("text", "")
     members = message.get("new_chat_members", [])
 
@@ -58,6 +164,7 @@ def process_update(data):
     for member in members:
         if not member.get("is_bot"):
             name = member.get("first_name", "မိတ်ဆွေ")
+
             send_message(
                 chat_id,
                 f"👋 မင်္ဂလာပါ {name}!\n"
@@ -69,26 +176,61 @@ def process_update(data):
 
     command = text.split()[0].split("@")[0].lower()
 
+    # Anti-Spam protection for groups
+    if is_group(chat) and sender.get("id"):
+
+        # Ignore bots and anonymous admin messages
+        if sender.get("is_bot") or message.get("sender_chat"):
+            pass
+
+        elif not command.startswith("/"):
+            user_id = sender["id"]
+
+            # Group admins are exempt
+            if not is_admin(chat_id, user_id):
+                if is_spam(chat_id, user_id, text):
+                    if message_id:
+                        delete_spam(chat_id, message_id)
+                    return
+
+    # Bot commands
     if command == "/start":
         send_message(
             chat_id,
             "🛡️ NOVA GUARD BOT ONLINE\n\n"
             "/rules - Group စည်းကမ်းများ\n"
-            "/status - Bot အခြေအနေ"
+            "/status - Bot အခြေအနေ\n"
+            "/antispam - Anti-Spam အခြေအနေ"
         )
 
     elif command == "/rules":
         send_message(
             chat_id,
-            "📜 GROUP RULES\n\n"
+            "📜 NOVA GUARD GROUP RULES\n\n"
             "1. အချင်းချင်း လေးစားပါ။\n"
             "2. Spam မလုပ်ရ။\n"
-            "3. ဆဲဆိုခြင်းနှင့် နှောင့်ယှက်ခြင်း မပြုရ။\n"
-            "4. Admin များ၏ စည်းမျဉ်းကို လိုက်နာပါ။"
+            "3. ထပ်ခါထပ်ခါ စာမပို့ရ။\n"
+            "4. ခွင့်မပြုထားသော Link များ မပို့ရ။\n"
+            "5. Admin များ၏ စည်းမျဉ်းကို လိုက်နာပါ။\n\n"
+            "🛡️ NOVA GUARD PROTECTION"
         )
 
     elif command == "/status":
-        send_message(chat_id, "🟢 NOVA GUARD is ONLINE.")
+        send_message(
+            chat_id,
+            "🟢 NOVA GUARD is ONLINE.\n"
+            "🛡️ Anti-Spam System: ACTIVE"
+        )
+
+    elif command == "/antispam":
+        send_message(
+            chat_id,
+            "🛡️ ANTI-SPAM STATUS\n\n"
+            "Status: ACTIVE\n"
+            "Flood Detection: ON\n"
+            "Repeated Message Detection: ON\n"
+            "Admin Exemption: ON"
+        )
 
 
 @app.get("/")
@@ -100,7 +242,8 @@ def home():
 def health():
     return jsonify({
         "status": "online",
-        "bot": "NOVA GUARD"
+        "bot": "NOVA GUARD",
+        "antispam": "active"
     })
 
 
@@ -110,30 +253,41 @@ def telegram_webhook():
         supplied = request.headers.get(
             "X-Telegram-Bot-Api-Secret-Token", ""
         )
+
         if supplied != WEBHOOK_SECRET:
             return jsonify({"ok": False}), 403
 
     data = request.get_json(silent=True) or {}
-    process_update(data)
+
+    try:
+        process_update(data)
+    except Exception:
+        logger.exception("UPDATE PROCESSING ERROR")
 
     return jsonify({"ok": True})
 
 
-# Register webhook when server starts
+# Register Telegram webhook
 if TOKEN and BASE_URL:
-    result = telegram("setWebhook", {
+    webhook_data = {
         "url": f"{BASE_URL}/telegram",
-        "secret_token": WEBHOOK_SECRET or None,
         "allowed_updates": [
             "message",
             "edited_message",
             "my_chat_member"
         ]
-    })
+    }
+
+    if WEBHOOK_SECRET:
+        webhook_data["secret_token"] = WEBHOOK_SECRET
+
+    result = telegram("setWebhook", webhook_data)
 
     if result and result.get("ok"):
         logger.info("NOVA GUARD WEBHOOK CONNECTED")
     else:
         logger.error("WEBHOOK SETUP FAILED")
 else:
-    logger.warning("BOT_TOKEN or RENDER_EXTERNAL_URL is missing")
+    logger.warning(
+        "BOT_TOKEN or RENDER_EXTERNAL_URL is missing"
+    )
